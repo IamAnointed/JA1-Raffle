@@ -145,36 +145,52 @@ let entries=[];            // {id,name,won}
 let col=null, localSeq=0, spinning=false, angle=0;
 
 /* ---------- storage (Netlify Function + Blobs) ---------- */
-let online=false,PIN='';
+let online=false,PIN='',busy=0,pinBad=false;
+const localWon=new Set();
+const isWon=e=>e.won||localWon.has(e.id);
 try{PIN=sessionStorage.getItem('pin')||'';}catch(e){}
 async function api(body){
   return fetch('/api/entries',{method:'POST',headers:{'content-type':'application/json','x-admin-pin':PIN},body:JSON.stringify(body)});
 }
 async function load(){
-  if(spinning)return;
-  try{const r=await fetch('/api/entries',{cache:'no-store'});const j=await r.json();entries=j.entries||[];online=true;}
+  if(spinning||busy)return;
+  try{const r=await fetch('/api/entries',{cache:'no-store'});const j=await r.json();
+    if(spinning||busy)return;entries=j.entries||[];online=true;}
   catch(e){online=false;}
   render();
 }
-async function addName(name){
-  name=name.trim().slice(0,40);if(!name)return 'empty';
-  try{const r=await api({action:'add',name});
-    if(r.status===409)return 'dup';if(!r.ok)return 'err';
-    await load();return 'ok';}catch(e){return 'err';}
+async function addNames(names){
+  names=names.map(n=>n.trim().slice(0,40)).filter(Boolean);
+  if(!names.length)return {added:0,dups:[],err:'empty'};
+  const known=new Set(entries.map(e=>norm(e.name))),fresh=[],dups=[];
+  names.forEach(n=>{const k=norm(n);if(known.has(k))dups.push(n);else{known.add(k);fresh.push(n);}});
+  if(!fresh.length)return {added:0,dups};
+  busy++;
+  const tmp=fresh.map((n,i)=>({id:'tmp'+Date.now()+i,name:n,won:false,t:Date.now()+i}));
+  entries=entries.concat(tmp);render();
+  try{
+    const r=await api({action:'add',names:fresh});if(!r.ok)throw 0;
+    const j=await r.json();(j.dups||[]).forEach(n=>dups.push(n));
+    busy--;await load();return {added:j.added,dups};
+  }catch(e){busy--;entries=entries.filter(x=>!tmp.includes(x));render();return {added:0,dups,err:'err'};}
 }
 async function patch(e,data){
-  Object.assign(e,data);render();
-  try{const r=await api({action:'patch',id:e.id,data});
-    if(r.status===401)$('hint').textContent='⚠️ Maling Admin PIN — hindi nasave ang pagbabago.';}catch(x){}
+  Object.assign(e,data);render();busy++;
+  try{const r=await api({action:'patch',id:e.id,data});pinBad=r.status===401;}catch(x){}
+  busy--;render();if(pinBad)load();
+}
+async function bulkAdmin(action){
+  busy++;try{const r=await api({action});pinBad=r.status===401;}catch(e){}
+  busy--;await load();
 }
 async function remove(e){
-  entries=entries.filter(x=>x!==e);render();
-  try{const r=await api({action:'remove',id:e.id});
-    if(r.status===401){$('hint').textContent='⚠️ Ilagay ang tamang Admin PIN sa Settings.';load();}}catch(x){}
+  entries=entries.filter(x=>x!==e);render();busy++;
+  try{const r=await api({action:'remove',id:e.id});pinBad=r.status===401;}catch(x){}
+  busy--;if(pinBad)load();else render();
 }
 
 /* ---------- derived ---------- */
-const pool=()=>$('rmv').checked?entries.filter(e=>!e.won):entries;
+const pool=()=>$('rmv').checked?entries.filter(e=>!isWon(e)):entries;
 
 /* ---------- audio / fx ---------- */
 let actx;
@@ -268,7 +284,7 @@ async function done(w){
   $('wname').textContent=w.name;$('modal').classList.add('on');confetti();
   setTimeout(confetti,500);
   window._last=w;
-  if($('rmv').checked)await patch(w,{won:true});
+  if($('rmv').checked){localWon.add(w.id);await patch(w,{won:true,lastWin:Date.now()});}
   else await patch(w,{lastWin:Date.now()});
   render();
 }
@@ -282,14 +298,14 @@ function render(){
   $('count').textContent=p.length;$('n2').textContent=entries.length;
   $('mode').textContent=online?'🟢 Live':'🔴 Offline — hindi maabot ang server';
   const ppl=$('people');ppl.textContent='';const cnt={};entries.forEach(e=>{const k=norm(e.name);cnt[k]=(cnt[k]||0)+1;});
-  entries.forEach(e=>{const li=document.createElement('li');if(e.won)li.className='won';if(cnt[norm(e.name)]>1)li.classList.add('dup');
+  entries.forEach(e=>{const li=document.createElement('li');if(isWon(e))li.className='won';if(cnt[norm(e.name)]>1)li.classList.add('dup');
     const s=document.createElement('span');s.textContent=e.name;
     const b=document.createElement('button');b.className='x';b.textContent='✕';b.title='Alisin';b.onclick=()=>remove(e);
     li.append(s,b);ppl.append(li);});
   const wl=$('winners');wl.textContent='';
-  entries.filter(e=>e.won).forEach(e=>{const li=document.createElement('li');li.textContent='🏆 '+e.name;wl.append(li);});
+  entries.filter(e=>isWon(e)||e.lastWin).sort((a,b)=>(a.lastWin||0)-(b.lastWin||0)).forEach(e=>{const li=document.createElement('li');li.textContent='🏆 '+e.name;wl.append(li);});
   $('spin').disabled=spinning||p.length<2;
-  $('hint').textContent=p.length<2?'Magdagdag ng kahit 2 pangalan para makapag-spin.':'Pindutin ang SPIN sa gitna!';
+  $('hint').textContent=pinBad?'⚠️ Walang/maling Admin PIN — hindi nasasave sa server ang remove/winner.':p.length<2?'Magdagdag ng kahit 2 pangalan para makapag-spin.':'Pindutin ang SPIN sa gitna!';
   draw();
 }
 const norm=x=>x.trim().toLowerCase();
@@ -304,15 +320,13 @@ $('bulk').addEventListener('input',()=>{
   $('bwarn').textContent=d.length?'⚠️ Duplicate na: '+d.join(', '):'';
 });
 $('add').onclick=async()=>{
-  const lines=parseBulk(),dups=[];let ok=0;
-  for(const l of lines){const r=await addName(l);if(r==='ok')ok++;else if(r==='dup')dups.push(l);}
-  $('bulk').value='';
-  $('bwarn').style.color=dups.length?'#ffb0b0':'#7dffb0';
-  $('bwarn').textContent=(ok?'✅ Na-add: '+ok+'. ':'')+(dups.length?'⚠️ Duplicate (hindi na-add): '+dups.join(', '):'');
+  const x=await addNames(parseBulk());$('bulk').value='';
+  $('bwarn').style.color=(x.dups.length||x.err)?'#ffb0b0':'#7dffb0';
+  $('bwarn').textContent=(x.added?'✅ Na-add: '+x.added+'. ':'')+(x.dups.length?'⚠️ Duplicate (hindi na-add): '+x.dups.join(', '):'')+(x.err==='err'?' ❌ May error, subukan ulit.':'');
 };
 $('clr').onclick=async()=>{
   if(!entries.length||!confirm_()) return;
-  for(const e of [...entries])await remove(e);
+  localWon.clear();entries=[];render();await bulkAdmin('clear');
 };
 let armed=0;
 function confirm_(){ // in-page confirm: press twice within 3s
@@ -320,7 +334,7 @@ function confirm_(){ // in-page confirm: press twice within 3s
   armed=Date.now();$('clr').textContent='Sigurado? Pindutin ulit';
   setTimeout(()=>{$('clr').textContent='Burahin lahat'},3000);return false;
 }
-$('restore').onclick=async()=>{for(const e of entries.filter(x=>x.won))await patch(e,{won:false});};
+$('restore').onclick=async()=>{localWon.clear();entries.forEach(e=>{e.won=false;e.lastWin=0;});render();await bulkAdmin('restore');};
 $('rmv').onchange=render;
 addEventListener('resize',()=>{if(!isJoin())draw();});
 
@@ -346,7 +360,7 @@ $('pin').oninput=()=>{PIN=$('pin').value;try{sessionStorage.setItem('pin',PIN)}c
 
 /* join view */
 async function join(){
-  const m=$('jMsg');const r=await addName($('jName').value);
+  const m=$('jMsg');const x=await addNames([$('jName').value]);const r=x.err||(x.dups.length?'dup':'ok');
   m.style.color=r==='ok'?'#7dffb0':'#ffb0b0';
   m.textContent={ok:'✅ Nakarehistro ka na! Good luck!',dup:'Naka-register na ang pangalang ito.',empty:'Ilagay muna ang pangalan.',err:'May problema — subukan ulit (offline ang server).'}[r];
   if(r==='ok'){$('jName').value='';$('jwarn').textContent='';}
@@ -364,7 +378,7 @@ function route(){
   if(!j)render();
 }
 addEventListener('hashchange',route);
-route();makeQR();load();setInterval(load,3000);
+route();makeQR();load();setInterval(load,1500);
 })();
 </script>
 </body>
