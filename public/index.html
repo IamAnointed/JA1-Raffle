@@ -90,6 +90,7 @@ body.zoom .sub{display:none}
         <canvas id="wheel"></canvas>
         <button class="hub" id="spin">SPIN</button>
       </div>
+      <button class="btn alt" id="shuffle">🔀 I-shuffle ang mga pangalan</button>
       <div class="mut" id="hint">Magdagdag ng kahit 2 pangalan para makapag-spin.</div>
     </div>
 
@@ -98,6 +99,7 @@ body.zoom .sub{display:none}
         <h2>⚙️ Settings</h2>
         <label class="sw"><input type="checkbox" id="rmv" checked> Tanggalin ang nanalo sa wheel</label>
         <label class="sw" style="margin-top:8px"><input type="checkbox" id="snd" checked> Sound effects</label>
+        <label class="sw" style="margin-top:8px"><input type="checkbox" id="shf" checked> I-shuffle ang wheel bago mag-spin</label>
         <input type="password" id="pin" placeholder="Admin PIN (para sa remove/winner)" style="margin-top:10px">
       </div>
 
@@ -132,6 +134,7 @@ body.zoom .sub{display:none}
   <div class="win">
     <div class="t">🏆 PANALO!</div>
     <div class="n" id="wname"></div>
+    <div class="mut" id="wnote" style="margin-bottom:12px;color:#ffb0b0"></div>
     <button class="btn" id="wok">Okay!</button>
   </div>
 </div>
@@ -146,8 +149,7 @@ let col=null, localSeq=0, spinning=false, angle=0;
 
 /* ---------- storage (Netlify Function + Blobs) ---------- */
 let online=false,PIN='',busy=0,pinBad=false;
-const localWon=new Set();
-const isWon=e=>e.won||localWon.has(e.id);
+const isWon=e=>e.won;
 try{PIN=sessionStorage.getItem('pin')||'';}catch(e){}
 async function api(body){
   return fetch('/api/entries',{method:'POST',headers:{'content-type':'application/json','x-admin-pin':PIN},body:JSON.stringify(body)});
@@ -174,23 +176,27 @@ async function addNames(names){
     busy--;await load();return {added:j.added,dups};
   }catch(e){busy--;entries=entries.filter(x=>!tmp.includes(x));render();return {added:0,dups,err:'err'};}
 }
-async function patch(e,data){
-  Object.assign(e,data);render();busy++;
-  try{const r=await api({action:'patch',id:e.id,data});pinBad=r.status===401;}catch(x){}
-  busy--;render();if(pinBad)load();
+async function patch(e,data){ // server-first: nothing changes without a valid PIN
+  busy++;let ok=false;
+  try{const r=await api({action:'patch',id:e.id,data});pinBad=r.status===401;ok=r.ok;}catch(x){}
+  if(ok)Object.assign(e,data);
+  busy--;render();return ok;
 }
 async function bulkAdmin(action){
   busy++;try{const r=await api({action});pinBad=r.status===401;}catch(e){}
   busy--;await load();
 }
 async function remove(e){
-  entries=entries.filter(x=>x!==e);render();busy++;
-  try{const r=await api({action:'remove',id:e.id});pinBad=r.status===401;}catch(x){}
-  busy--;if(pinBad)load();else render();
+  busy++;let ok=false;
+  try{const r=await api({action:'remove',id:e.id});pinBad=r.status===401;ok=r.ok;}catch(x){}
+  if(ok)entries=entries.filter(x=>x!==e);
+  busy--;render();
 }
 
 /* ---------- derived ---------- */
-const pool=()=>$('rmv').checked?entries.filter(e=>!isWon(e)):entries;
+const rank=new Map();
+const rk=e=>{const k=norm(e.name);if(!rank.has(k))rank.set(k,Math.random());return rank.get(k);};
+const pool=()=>($('rmv').checked?entries.filter(e=>!isWon(e)):entries).slice().sort((a,b)=>rk(a)-rk(b));
 
 /* ---------- audio / fx ---------- */
 let actx;
@@ -262,10 +268,14 @@ function indexAt(n){ // segment under the top pointer
   const a=Math.PI*2/n,rel=((-Math.PI/2-angle)%(Math.PI*2)+Math.PI*2)%(Math.PI*2);
   return Math.floor(rel/a)%n;
 }
-function spin(){
-  const list=pool();if(spinning||list.length<2)return;
+async function spin(){
+  if(spinning||pool().length<2)return;
   if(actx&&actx.state==='suspended')actx.resume();
   spinning=true;$('spin').disabled=true;
+  if($('shf').checked){
+    for(let i=0;i<7;i++){rank.clear();draw();beep(300+i*50,.04,'square',.04);await new Promise(r=>setTimeout(r,70));}
+  }
+  const list=pool();
   const n=list.length,a=Math.PI*2/n,win=Math.floor(Math.random()*n);
   const jitter=(Math.random()-.5)*a*.7;
   const target=-Math.PI/2-(win+.5)*a-jitter;
@@ -284,12 +294,20 @@ async function done(w){
   $('wname').textContent=w.name;$('modal').classList.add('on');confetti();
   setTimeout(confetti,500);
   window._last=w;
-  if($('rmv').checked){localWon.add(w.id);await patch(w,{won:true,lastWin:Date.now()});}
-  else await patch(w,{lastWin:Date.now()});
+  $('wnote').textContent='';
+  let ok;
+  if($('rmv').checked)ok=await patch(w,{won:true,lastWin:Date.now()});
+  else ok=await patch(w,{lastWin:Date.now()});
+  if(!ok)$('wnote').textContent='⚠️ Walang/maling Admin PIN — hindi inalis sa wheel at hindi nasave ang nanalo.';
   render();
 }
 $('wok').onclick=()=>$('modal').classList.remove('on');
 $('spin').onclick=spin;
+$('shuffle').onclick=async()=>{
+  if(spinning)return;spinning=true;
+  for(let i=0;i<8;i++){rank.clear();draw();beep(300+i*40,.04,'square',.04);await new Promise(r=>setTimeout(r,70));}
+  spinning=false;render();
+};
 
 /* ---------- ui ---------- */
 function render(){
@@ -305,7 +323,7 @@ function render(){
   const wl=$('winners');wl.textContent='';
   entries.filter(e=>isWon(e)||e.lastWin).sort((a,b)=>(a.lastWin||0)-(b.lastWin||0)).forEach(e=>{const li=document.createElement('li');li.textContent='🏆 '+e.name;wl.append(li);});
   $('spin').disabled=spinning||p.length<2;
-  $('hint').textContent=pinBad?'⚠️ Walang/maling Admin PIN — hindi nasasave sa server ang remove/winner.':p.length<2?'Magdagdag ng kahit 2 pangalan para makapag-spin.':'Pindutin ang SPIN sa gitna!';
+  $('hint').textContent=pinBad?'⚠️ Walang/maling Admin PIN — hindi gagana ang remove at pag-save ng nanalo.':p.length<2?'Magdagdag ng kahit 2 pangalan para makapag-spin.':'Pindutin ang SPIN sa gitna!';
   draw();
 }
 const norm=x=>x.trim().toLowerCase();
@@ -326,7 +344,7 @@ $('add').onclick=async()=>{
 };
 $('clr').onclick=async()=>{
   if(!entries.length||!confirm_()) return;
-  localWon.clear();entries=[];render();await bulkAdmin('clear');
+  await bulkAdmin('clear');
 };
 let armed=0;
 function confirm_(){ // in-page confirm: press twice within 3s
@@ -334,7 +352,7 @@ function confirm_(){ // in-page confirm: press twice within 3s
   armed=Date.now();$('clr').textContent='Sigurado? Pindutin ulit';
   setTimeout(()=>{$('clr').textContent='Burahin lahat'},3000);return false;
 }
-$('restore').onclick=async()=>{localWon.clear();entries.forEach(e=>{e.won=false;e.lastWin=0;});render();await bulkAdmin('restore');};
+$('restore').onclick=async()=>{await bulkAdmin('restore');};
 $('rmv').onchange=render;
 addEventListener('resize',()=>{if(!isJoin())draw();});
 
@@ -356,7 +374,7 @@ function makeQR(){
   try{new QRCode($('qr'),{text:url,width:200,height:200,correctLevel:QRCode.CorrectLevel.M});}catch(e){}
 }
 $('pin').value=PIN;
-$('pin').oninput=()=>{PIN=$('pin').value;try{sessionStorage.setItem('pin',PIN)}catch(e){}};
+$('pin').oninput=()=>{PIN=$('pin').value;pinBad=false;render();try{sessionStorage.setItem('pin',PIN)}catch(e){}};
 
 /* join view */
 async function join(){
